@@ -641,6 +641,35 @@ function runtimeTools(f,id){
  return {tmux,session,pane,capture,send,backend};
 }
 
+test('new task opens Codex after the creator releases its lifecycle lock',async({page})=>{
+ const f=fixture();
+ const realTmux=execFileSync('which',['tmux'],{encoding:'utf8'}).trim();
+ // Start the real shell immediately, but keep creation inside ensure_work
+ // long enough for resume to contend with its parent's lifecycle lock.
+ writeFileSync(join(f.dir,'tmux'),`#!/usr/bin/env python3
+import subprocess, sys, time
+result = subprocess.run([${JSON.stringify(realTmux)}, *sys.argv[1:]])
+if 'new-window' in sys.argv and 'work' in sys.argv:
+    time.sleep(3)
+sys.exit(result.returncode)
+`,{mode:0o755});
+ f.env.PATH=`${f.dir}:${f.env.PATH}`;
+ const server=await manager(f);
+ try{
+  await page.goto(server.url);
+  await page.getByRole('button',{name:'New task'}).click();
+  await page.getByLabel('Task ID').fill('launch-race');
+  await page.getByRole('button',{name:'Start and open Codex'}).click();
+  const row=taskRow(page,'launch-race');
+  await expect(row.locator('.task-summary')).toHaveText('Fixture conversation',{timeout:15000});
+  const r=runtimeTools(f,'launch-race'),work=r.pane('work');
+  expect(r.capture(work)).toContain('Fixture Codex conversation ready');
+  expect(r.capture(work)).not.toContain('is busy');
+  await page.reload();
+  await expect(taskRow(page,'launch-race').locator('.task-summary')).toHaveText('Fixture conversation');
+ }finally{await stop(server);cleanup(f);}
+});
+
 for(const trustScope of ['project','repository','untrusted workspace']){
  test(`Codex startup inherits ${trustScope} trust without replacing explicit decisions`,async({page})=>{
   const f=fixture(),config=join(f.dir,'codex-config.json'),root=realpathSync(f.root),workspace=join(root,'repo-tasks','trust');

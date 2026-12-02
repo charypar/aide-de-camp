@@ -261,6 +261,26 @@ impl Project {
             format!("Task {id} is busy; retry when its current operation finishes")
         })
     }
+    pub async fn wait_task_lock(&self, id: &str, timeout: Duration) -> Result<Lock> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match self.task_lock(id) {
+                Ok(lock) => return Ok(lock),
+                Err(error) => {
+                    let contended = error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+                    if !contended || tokio::time::Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                }
+            }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(50)),
+            )
+            .await;
+        }
+    }
     pub fn begin_startup(&self, id: &str) -> Result<()> {
         self.db
             .execute("INSERT OR IGNORE INTO task_startups VALUES(?)", [id])?;
@@ -526,6 +546,50 @@ mod tests {
         assert!(another.task_lock("two").is_ok());
         drop(held);
         assert!(another.task_lock("one").is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_lock_wait_allows_launch_after_startup_releases_ownership() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::init(temp.path())?;
+        let held = project.task_lock("launch")?;
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+        };
+        let (acquired, ()) = tokio::join!(
+            project.wait_task_lock("launch", Duration::from_secs(2)),
+            release
+        );
+        let acquired = acquired?;
+        assert!(project.task_busy("launch"));
+        drop(acquired);
+        assert!(!project.task_busy("launch"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_lock_wait_is_bounded_and_preserves_other_errors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::init(temp.path())?;
+        let _held = project.task_lock("launch")?;
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            project.wait_task_lock("launch", Duration::from_millis(100)),
+        )
+        .await?
+        .err()
+        .expect("held lock must time out");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(error.to_string().contains("Task launch is busy"));
+        let error = project
+            .wait_task_lock("../invalid", Duration::from_secs(2))
+            .await
+            .err()
+            .expect("invalid ID must fail");
+        assert!(error.to_string().contains("Task IDs must"));
         Ok(())
     }
 

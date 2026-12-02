@@ -244,7 +244,13 @@ impl Runtime {
             self.fork_conversation(&project, &task, &mut rpc, &source)
                 .await?;
         }
-        let _transition = project.task_lock(&task.id)?;
+        // The work shell can reach resume before its creator releases startup
+        // ownership. Monitoring also briefly takes this lock between RPC calls.
+        // Wait without blocking the executor, then reload under ownership so a
+        // concurrent cleanup still prevents launching into a closed task.
+        let _transition = project
+            .wait_task_lock(&task.id, Duration::from_secs(15))
+            .await?;
         let task = project.task(&task.id)?;
         if task.lifecycle != Lifecycle::Open {
             bail!("Task is no longer open");
